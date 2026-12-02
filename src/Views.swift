@@ -14,7 +14,7 @@ struct VisualEffectBackground: NSViewRepresentable {
         let view = DraggableVisualEffectView()
         view.material = isActive ? .windowBackground : .hudWindow
         view.blendingMode = .behindWindow
-        view.state = .active
+        view.state = isActive ? .inactive : .active
         view.allowWindowDrag = isDraggable
         return view
     }
@@ -24,6 +24,10 @@ struct VisualEffectBackground: NSViewRepresentable {
         let targetMaterial: NSVisualEffectView.Material = isActive ? .windowBackground : .hudWindow
         if nsView.material != targetMaterial {
             nsView.material = targetMaterial
+        }
+        let targetState: NSVisualEffectView.State = isActive ? .inactive : .active
+        if nsView.state != targetState {
+            nsView.state = targetState
         }
     }
 }
@@ -57,6 +61,25 @@ struct WindowDragHandle: NSViewRepresentable {
     }
 }
 
+private enum EditorTarget: Identifiable {
+    case create
+    case edit(TodoItem)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let item): return "edit-\(item.id)"
+        }
+    }
+
+    var editingItem: TodoItem? {
+        switch self {
+        case .create: return nil
+        case .edit(let item): return item
+        }
+    }
+}
+
 struct TodoRootView: View {
     @ObservedObject var store: TodoStore
     var onMinimize: () -> Void
@@ -64,8 +87,8 @@ struct TodoRootView: View {
 
     @State private var expandedIDs: Set<String> = []
     @State private var notesExpandedIDs: Set<String> = []
-    @State private var showingForm = false
-    @State private var editingItem: TodoItem? = nil
+    @State private var editorTarget: EditorTarget? = nil
+    @State private var pendingDeleteItem: TodoItem? = nil
     @State private var showingOpacityPopover = false
     @State private var isEditingIdleOpacity = false
     @State private var isEditingActiveOpacity = false
@@ -79,6 +102,7 @@ struct TodoRootView: View {
 
             Color(nsColor: .windowBackgroundColor)
                 .opacity(store.isVisuallyActive ? 0.92 : 0.25)
+                .animation(.easeInOut(duration: 0.18), value: store.isVisuallyActive)
 
             VStack(spacing: 0) {
                 headerBar
@@ -90,7 +114,6 @@ struct TodoRootView: View {
                 mainListArea
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: store.isVisuallyActive)
         .onHover { hovering in
             onHoverChanged(hovering)
         }
@@ -99,13 +122,13 @@ struct TodoRootView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
         )
-        .sheet(isPresented: $showingForm) {
+        .sheet(item: $editorTarget) { target in
             TodoEditorSheet(
                 existingProjects: store.projects,
                 defaultProject: store.selectedProject ?? store.projects.first ?? "通用待办",
-                editingItem: editingItem
+                editingItem: target.editingItem
             ) { proj, title, prio, summary, checks, notes, convTitle, convId in
-                if let editing = editingItem {
+                if let editing = target.editingItem {
                     store.updateItem(
                         id: editing.id,
                         project: proj,
@@ -130,6 +153,27 @@ struct TodoRootView: View {
                     )
                 }
             }
+        }
+        .confirmationDialog(
+            "确认删除这条待办？",
+            isPresented: Binding(
+                get: { pendingDeleteItem != nil },
+                set: { if !$0 { pendingDeleteItem = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteItem
+        ) { item in
+            Button("删除", role: .destructive) {
+                expandedIDs.remove(item.id)
+                notesExpandedIDs.remove(item.id)
+                store.deleteItem(id: item.id)
+                pendingDeleteItem = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteItem = nil
+            }
+        } message: { item in
+            Text(item.title)
         }
     }
 
@@ -207,6 +251,9 @@ struct TodoRootView: View {
                             onEditingChanged: { editing in
                                 isEditingIdleOpacity = editing
                                 store.previewOpacity = editing ? store.desktopIdleOpacity : nil
+                                if !editing {
+                                    store.commitOpacitySettings()
+                                }
                             }
                         )
                         .onChange(of: store.desktopIdleOpacity) { _, newValue in
@@ -232,6 +279,9 @@ struct TodoRootView: View {
                             onEditingChanged: { editing in
                                 isEditingActiveOpacity = editing
                                 store.previewOpacity = editing ? store.activeOpacity : nil
+                                if !editing {
+                                    store.commitOpacitySettings()
+                                }
                             }
                         )
                         .onChange(of: store.activeOpacity) { _, newValue in
@@ -261,6 +311,7 @@ struct TodoRootView: View {
                     isEditingIdleOpacity = false
                     isEditingActiveOpacity = false
                     store.previewOpacity = nil
+                    store.commitOpacitySettings()
                 }
             }
 
@@ -275,8 +326,7 @@ struct TodoRootView: View {
             .help(store.showCompleted ? "隐藏已完成" : "显示已完成")
 
             Button {
-                editingItem = nil
-                showingForm = true
+                editorTarget = .create
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .semibold))
@@ -380,37 +430,38 @@ struct TodoRootView: View {
     }
 
     private var mainListArea: some View {
-        ScrollView {
+        let targetProjects = store.selectedProject.map { [$0] } ?? store.projects
+        let sections = targetProjects.compactMap { proj -> (String, [TodoItem])? in
+            let projItems = store.visibleItems(for: proj)
+            return projItems.isEmpty ? nil : (proj, projItems)
+        }
+
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                let targetProjects = store.selectedProject.map { [$0] } ?? store.projects
-
-                ForEach(targetProjects, id: \.self) { proj in
-                    let projItems = store.visibleItems(for: proj)
-                    if !projItems.isEmpty {
-                        if store.selectedProject == nil {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(ProjectStyle.color(for: proj))
-                                    .frame(width: 8, height: 8)
-                                Text(proj)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                Text("(\(projItems.count))")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
-                                Spacer()
-                            }
-                            .padding(.top, 4)
-                            .padding(.horizontal, 2)
+                ForEach(sections, id: \.0) { proj, projItems in
+                    if store.selectedProject == nil {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(ProjectStyle.color(for: proj))
+                                .frame(width: 8, height: 8)
+                            Text(proj)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text("(\(projItems.count))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                            Spacer()
                         }
+                        .padding(.top, 4)
+                        .padding(.horizontal, 2)
+                    }
 
-                        ForEach(projItems) { item in
-                            todoCard(item)
-                        }
+                    ForEach(projItems) { item in
+                        todoCard(item)
                     }
                 }
 
-                if targetProjects.allSatisfy({ store.visibleItems(for: $0).isEmpty }) {
+                if sections.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "checkmark.seal")
                             .font(.system(size: 28))
@@ -619,8 +670,7 @@ struct TodoRootView: View {
                     Spacer()
 
                     Button {
-                        editingItem = item
-                        showingForm = true
+                        editorTarget = .edit(item)
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 11.5))
@@ -629,7 +679,7 @@ struct TodoRootView: View {
                     .help("编辑")
 
                     Button {
-                        store.deleteItem(id: item.id)
+                        pendingDeleteItem = item
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 11.5))
@@ -652,6 +702,7 @@ struct TodoRootView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(store.isVisuallyActive ? 0.12 : 0.08), lineWidth: 0.5)
         )
+        .animation(.easeInOut(duration: 0.18), value: store.isVisuallyActive)
     }
 
     private func toggleExpanded(_ id: String) {
