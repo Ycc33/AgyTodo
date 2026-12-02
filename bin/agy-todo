@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+
+DATA_FILE = os.path.expanduser("~/.gemini/todo/todos.json")
+APP_PATH = "/Applications/AgyTodo.app"
+PRIORITY_ORDER = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_data() -> dict:
+    if not os.path.exists(DATA_FILE):
+        return {"version": 1, "items": []}
+    with open(DATA_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        return {"version": 1, "items": []}
+    data.setdefault("version", 1)
+    data.setdefault("items", [])
+    return data
+
+
+def save_data(data: dict) -> None:
+    parent = os.path.dirname(DATA_FILE)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(parent, f".todos.{os.getpid()}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, DATA_FILE)
+
+
+def next_id(items: list[dict]) -> str:
+    max_num = 0
+    for item in items:
+        raw = str(item.get("id", ""))
+        if raw.startswith("todo-"):
+            try:
+                max_num = max(max_num, int(raw[5:]))
+            except ValueError:
+                pass
+    return f"todo-{max_num + 1:03d}"
+
+
+def find_item(items: list[dict], item_id: str) -> dict | None:
+    for item in items:
+        if item.get("id") == item_id:
+            return item
+    return None
+
+
+def print_human(items: list[dict]) -> None:
+    if not items:
+        print("（当前无匹配的待办事项）")
+        return
+
+    grouped: dict[str, list[dict]] = {}
+    for item in items:
+        grouped.setdefault(item.get("project") or "通用待办", []).append(item)
+
+    for project, group in grouped.items():
+        group.sort(
+            key=lambda x: (
+                1 if x.get("completed") else 0,
+                PRIORITY_ORDER.get(x.get("priority", "none"), 4),
+                x.get("id", ""),
+            )
+        )
+        print(f"=== {project} ({len(group)}) ===")
+        for idx, item in enumerate(group, 1):
+            mark = "[x]" if item.get("completed") else "[ ]"
+            prio = item.get("priority", "none")
+            prio_tag = f"[{prio}] " if prio != "none" else ""
+            checks = item.get("checklist") or []
+            check_info = ""
+            if checks:
+                done_cnt = sum(1 for c in checks if c.get("done"))
+                check_info = f" ({done_cnt}/{len(checks)})"
+            print(f"  {idx}. {mark} {prio_tag}{item.get('title', '')}{check_info}  [{item.get('id')}]")
+            if item.get("conversationId"):
+                title = item.get("conversationTitle") or "原对话"
+                print(f"     对话：{title} (conversation://{item['conversationId']})")
+
+
+def parse_links(raw_links: list[str]) -> list[dict]:
+    out = []
+    for raw in raw_links or []:
+        if "|" in raw:
+            title, url = raw.split("|", 1)
+            out.append({"title": title.strip(), "url": url.strip()})
+        elif raw.strip():
+            out.append({"title": raw.strip(), "url": raw.strip()})
+    return out
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_data()
+    items = data["items"]
+    if args.project:
+        target = args.project.strip().lower()
+        items = [i for i in items if (i.get("project") or "").lower() == target]
+    if not args.all:
+        items = [i for i in items if not i.get("completed")]
+    if args.json:
+        print(json.dumps({"items": items}, ensure_ascii=False, indent=2))
+    else:
+        print_human(items)
+    return 0
+
+
+def cmd_projects(args: argparse.Namespace) -> int:
+    data = load_data()
+    stats: dict[str, list[int]] = {}
+    for item in data["items"]:
+        proj = item.get("project") or "通用待办"
+        counts = stats.setdefault(proj, [0, 0])
+        if item.get("completed"):
+            counts[1] += 1
+        else:
+            counts[0] += 1
+    if args.json:
+        out = [{"project": k, "open": v[0], "completed": v[1]} for k, v in stats.items()]
+        print(json.dumps({"projects": out}, ensure_ascii=False, indent=2))
+    else:
+        for k, v in stats.items():
+            print(f"- {k}: 未完成 {v[0]} / 已完成 {v[1]}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    data = load_data()
+    items = data["items"]
+    project = args.project.strip()
+    title = args.title.strip()
+    if not project or not title:
+        print("错误：--project 与 --title 不能为空", file=sys.stderr)
+        return 1
+
+    if not args.allow_duplicate:
+        for existing in items:
+            if (
+                not existing.get("completed")
+                and (existing.get("project") or "").lower() == project.lower()
+                and existing.get("title") == title
+            ):
+                if args.json:
+                    print(json.dumps({"skippedExisting": True, "item": existing}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"已存在未完成同名待办（跳过重复创建）：[{existing['project']}] {existing['title']} ({existing['id']})")
+                return 0
+
+    now = now_iso()
+    checklist = [
+        {"id": f"c{idx + 1}", "text": text.strip(), "done": False}
+        for idx, text in enumerate(args.check or [])
+        if text.strip()
+    ]
+    new_item = {
+        "id": next_id(items),
+        "project": project,
+        "title": title,
+        "priority": args.priority,
+        "completed": False,
+        "summary": args.summary.strip() if args.summary else "",
+        "checklist": checklist,
+        "notes": args.notes or "",
+        "conversationId": (args.conv_id or "").strip(),
+        "conversationTitle": (args.conv_title or "").strip(),
+        "externalLinks": parse_links(args.link),
+        "tags": [t.strip() for t in (args.tag or []) if t.strip()],
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    items.append(new_item)
+    save_data(data)
+    if args.json:
+        print(json.dumps({"skippedExisting": False, "item": new_item}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已添加：[{new_item['project']}] {new_item['title']} ({new_item['id']})")
+    return 0
+
+
+def cmd_set_completed(args: argparse.Namespace, completed: bool) -> int:
+    data = load_data()
+    item = find_item(data["items"], args.id.strip())
+    if not item:
+        print(f"错误：未找到 ID 为 {args.id} 的待办", file=sys.stderr)
+        return 1
+    item["completed"] = completed
+    item["updatedAt"] = now_iso()
+    save_data(data)
+    if args.json:
+        print(json.dumps({"item": item}, ensure_ascii=False, indent=2))
+    else:
+        state_str = "已完成" if completed else "未完成"
+        print(f"已更新：{item['title']} ({item['id']}) -> {state_str}")
+    return 0
+
+
+def cmd_toggle_check(args: argparse.Namespace) -> int:
+    data = load_data()
+    item = find_item(data["items"], args.id.strip())
+    if not item:
+        print(f"错误：未找到 ID 为 {args.id} 的待办", file=sys.stderr)
+        return 1
+    checks = item.get("checklist") or []
+    idx = args.index - 1
+    if idx < 0 or idx >= len(checks):
+        print(f"错误：验收项索引 {args.index} 超出范围（共 {len(checks)} 项）", file=sys.stderr)
+        return 1
+    checks[idx]["done"] = not bool(checks[idx].get("done"))
+    item["updatedAt"] = now_iso()
+    save_data(data)
+    if args.json:
+        print(json.dumps({"item": item}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已切换验收项 {args.index}：{checks[idx]['text']} -> {'已完成' if checks[idx]['done'] else '未完成'}")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    data = load_data()
+    item = find_item(data["items"], args.id.strip())
+    if not item:
+        print(f"错误：未找到 ID 为 {args.id} 的待办", file=sys.stderr)
+        return 1
+    if args.project is not None:
+        item["project"] = args.project.strip()
+    if args.title is not None:
+        item["title"] = args.title.strip()
+    if args.priority is not None:
+        item["priority"] = args.priority
+    if args.summary is not None:
+        item["summary"] = args.summary.strip()
+    if args.notes is not None:
+        item["notes"] = args.notes
+    if args.conv_id is not None:
+        item["conversationId"] = args.conv_id.strip()
+    if args.conv_title is not None:
+        item["conversationTitle"] = args.conv_title.strip()
+    item["updatedAt"] = now_iso()
+    save_data(data)
+    if args.json:
+        print(json.dumps({"item": item}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已更新：[{item['project']}] {item['title']} ({item['id']})")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    data = load_data()
+    before = len(data["items"])
+    data["items"] = [i for i in data["items"] if i.get("id") != args.id.strip()]
+    if len(data["items"]) == before:
+        print(f"错误：未找到 ID 为 {args.id} 的待办", file=sys.stderr)
+        return 1
+    save_data(data)
+    if args.json:
+        print(json.dumps({"deleted": args.id.strip()}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已删除：{args.id.strip()}")
+    return 0
+
+
+def cmd_open(_: argparse.Namespace) -> int:
+    if not os.path.exists(APP_PATH):
+        print(f"错误：未找到桌面应用 {APP_PATH}", file=sys.stderr)
+        return 1
+    subprocess.run(["/usr/bin/open", "-a", APP_PATH], check=True)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="agy-todo", description="Antigravity 本地桌面待办管理工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="列出待办事项")
+    p_list.add_argument("--project", help="按项目名筛选")
+    p_list.add_argument("--all", action="store_true", help="包含已完成事项")
+    p_list.add_argument("--json", action="store_true", help="JSON 格式输出")
+
+    p_proj = sub.add_parser("projects", help="统计各项目待办数量")
+    p_proj.add_argument("--json", action="store_true", help="JSON 格式输出")
+
+    p_add = sub.add_parser("add", help="新增一条待办")
+    p_add.add_argument("--project", required=True, help="项目名")
+    p_add.add_argument("--title", required=True, help="待办标题")
+    p_add.add_argument("--priority", default="medium", choices=["urgent", "high", "medium", "low", "none"])
+    p_add.add_argument("--summary", default="", help="背景概述")
+    p_add.add_argument("--check", action="append", default=[], help="验收子项（可重复传多次）")
+    p_add.add_argument("--notes", default="", help="技术备注或文件路径")
+    p_add.add_argument("--tag", action="append", default=[], help="标签（可重复）")
+    p_add.add_argument("--conv-id", default="", help="来源对话 Conversation ID")
+    p_add.add_argument("--conv-title", default="", help="来源对话标题")
+    p_add.add_argument("--link", action="append", default=[], help="外部链接，格式：标题|URL")
+    p_add.add_argument("--allow-duplicate", action="store_true", help="允许同项目同名未完成待办重复创建")
+    p_add.add_argument("--json", action="store_true", help="JSON 格式输出")
+
+    p_comp = sub.add_parser("complete", help="标记为已完成")
+    p_comp.add_argument("--id", required=True, help="待办 ID，例如 todo-001")
+    p_comp.add_argument("--json", action="store_true")
+
+    p_reopen = sub.add_parser("reopen", help="重新打开待办")
+    p_reopen.add_argument("--id", required=True, help="待办 ID")
+    p_reopen.add_argument("--json", action="store_true")
+
+    p_tc = sub.add_parser("toggle-check", help="切换某条验收子项状态")
+    p_tc.add_argument("--id", required=True, help="待办 ID")
+    p_tc.add_argument("--index", required=True, type=int, help="验收子项序号（从 1 开始）")
+    p_tc.add_argument("--json", action="store_true")
+
+    p_upd = sub.add_parser("update", help="更新待办字段")
+    p_upd.add_argument("--id", required=True, help="待办 ID")
+    p_upd.add_argument("--project")
+    p_upd.add_argument("--title")
+    p_upd.add_argument("--priority", choices=["urgent", "high", "medium", "low", "none"])
+    p_upd.add_argument("--summary")
+    p_upd.add_argument("--notes")
+    p_upd.add_argument("--conv-id")
+    p_upd.add_argument("--conv-title")
+    p_upd.add_argument("--json", action="store_true")
+
+    p_del = sub.add_parser("delete", help="删除待办")
+    p_del.add_argument("--id", required=True, help="待办 ID")
+    p_del.add_argument("--json", action="store_true")
+
+    sub.add_parser("open", help="打开或前置桌面待办浮窗")
+
+    args = parser.parse_args()
+    if args.cmd == "list":
+        return cmd_list(args)
+    if args.cmd == "projects":
+        return cmd_projects(args)
+    if args.cmd == "add":
+        return cmd_add(args)
+    if args.cmd == "complete":
+        return cmd_set_completed(args, True)
+    if args.cmd == "reopen":
+        return cmd_set_completed(args, False)
+    if args.cmd == "toggle-check":
+        return cmd_toggle_check(args)
+    if args.cmd == "update":
+        return cmd_update(args)
+    if args.cmd == "delete":
+        return cmd_delete(args)
+    if args.cmd == "open":
+        return cmd_open(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
