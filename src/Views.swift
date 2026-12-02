@@ -61,48 +61,100 @@ struct WindowDragHandle: NSViewRepresentable {
     }
 }
 
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 6
-    var lineSpacing: CGFloat = 6
+struct HorizontalWheelScrollView<Content: View>: NSViewRepresentable {
+    let content: Content
+    let targetRatio: CGFloat?
+    let scrollTrigger: Int
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var maxLineWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                maxLineWidth = max(maxLineWidth, x - spacing)
-                x = 0
-                y += lineHeight + lineSpacing
-                lineHeight = 0
-            }
-            x += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
-        }
-        maxLineWidth = max(maxLineWidth, max(0, x - spacing))
-        let totalWidth = maxWidth.isFinite ? maxWidth : maxLineWidth
-        return CGSize(width: totalWidth, height: y + lineHeight)
+    init(
+        targetRatio: CGFloat? = nil,
+        scrollTrigger: Int = 0,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.targetRatio = targetRatio
+        self.scrollTrigger = scrollTrigger
+        self.content = content()
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var lineHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += lineHeight + lineSpacing
-                lineHeight = 0
+    final class WheelHorizontalNSScrollView: NSScrollView {
+        override func scrollWheel(with event: NSEvent) {
+            guard let docView = documentView else {
+                super.scrollWheel(with: event)
+                return
             }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            lineHeight = max(lineHeight, size.height)
+            let maxX = max(0, docView.frame.width - contentView.bounds.width)
+            guard maxX > 0 else {
+                super.scrollWheel(with: event)
+                return
+            }
+            if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+                super.scrollWheel(with: event)
+                return
+            }
+            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 18.0)
+            let currentX = contentView.bounds.origin.x
+            let newX = min(max(0, currentX - delta), maxX)
+            contentView.scroll(to: NSPoint(x: newX, y: 0))
+            reflectScrolledClipView(contentView)
+        }
+    }
+
+    final class Coordinator {
+        var hostingView: NSHostingView<Content>
+        var lastScrollTrigger: Int = 0
+
+        init(rootView: Content) {
+            self.hostingView = NSHostingView(rootView: rootView)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(rootView: content)
+    }
+
+    func makeNSView(context: Context) -> WheelHorizontalNSScrollView {
+        let scrollView = WheelHorizontalNSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.contentView.drawsBackground = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.horizontalScrollElasticity = .allowed
+        scrollView.verticalScrollElasticity = .none
+        scrollView.borderType = .noBorder
+
+        let hosting = context.coordinator.hostingView
+        let fit = hosting.fittingSize
+        hosting.frame = NSRect(origin: .zero, size: NSSize(width: fit.width, height: max(28, fit.height)))
+        scrollView.documentView = hosting
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: WheelHorizontalNSScrollView, context: Context) {
+        let hosting = context.coordinator.hostingView
+        hosting.rootView = content
+        let fit = hosting.fittingSize
+        let width = max(scrollView.contentView.bounds.width, fit.width)
+        let height = max(28, fit.height)
+        if hosting.frame.size != NSSize(width: width, height: height) {
+            hosting.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
+        }
+
+        let maxX = max(0, hosting.frame.width - scrollView.contentView.bounds.width)
+        if scrollView.contentView.bounds.origin.x > maxX {
+            scrollView.contentView.scroll(to: NSPoint(x: maxX, y: 0))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        if scrollTrigger != context.coordinator.lastScrollTrigger {
+            context.coordinator.lastScrollTrigger = scrollTrigger
+            if let ratio = targetRatio {
+                let targetX = min(max(0, maxX * ratio), maxX)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: targetX, y: 0))
+                }
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
         }
     }
 }
@@ -136,6 +188,9 @@ struct TodoRootView: View {
     @State private var editorTarget: EditorTarget? = nil
     @State private var pendingDeleteItem: TodoItem? = nil
     @State private var showingOpacityPopover = false
+    @State private var showingProjectPicker = false
+    @State private var tabScrollTrigger = 0
+    @State private var tabTargetRatio: CGFloat? = nil
     @State private var isEditingIdleOpacity = false
     @State private var isEditingActiveOpacity = false
 
@@ -394,35 +449,75 @@ struct TodoRootView: View {
         .frame(height: 40)
     }
 
-    private var projectTabsContent: some View {
-        FlowLayout(spacing: 6, lineSpacing: 6) {
-            projectChip(title: "全部", count: store.openCount, color: .accentColor, isSelected: store.selectedProject == nil) {
-                store.selectedProject = nil
-            }
+    private var projectTabsBar: some View {
+        HStack(spacing: 6) {
+            HorizontalWheelScrollView(targetRatio: tabTargetRatio, scrollTrigger: tabScrollTrigger) {
+                HStack(spacing: 6) {
+                    projectChip(title: "全部", count: store.openCount, color: .accentColor, isSelected: store.selectedProject == nil) {
+                        store.selectedProject = nil
+                    }
 
-            ForEach(Array(store.projects.enumerated()), id: \.element) { idx, proj in
-                projectChip(
-                    title: proj,
-                    count: store.openCount(for: proj),
-                    color: ProjectStyle.color(for: proj, index: idx),
-                    isSelected: store.selectedProject == proj
-                ) {
-                    store.selectedProject = proj
+                    ForEach(Array(store.projects.enumerated()), id: \.element) { idx, proj in
+                        projectChip(
+                            title: proj,
+                            count: store.openCount(for: proj),
+                            color: ProjectStyle.color(for: proj, index: idx),
+                            isSelected: store.selectedProject == proj
+                        ) {
+                            store.selectedProject = proj
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+                .padding(.trailing, 10)
+            }
+            .frame(height: 28)
+            .mask(
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 14)
+                }
+            )
+
+            Button {
+                showingProjectPicker.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("\(store.projects.count)")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4.5)
+                .background(
+                    Capsule()
+                        .fill(showingProjectPicker ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.08))
+                )
+            }
+            .buttonStyle(.plain)
+            .help("查看或搜索全部项目")
+            .popover(isPresented: $showingProjectPicker, arrowEdge: .bottom) {
+                ProjectPickerPopover(
+                    projects: store.projects,
+                    openCountAll: store.openCount,
+                    openCountForProject: { store.openCount(for: $0) },
+                    selectedProject: store.selectedProject
+                ) { chosen in
+                    store.selectedProject = chosen
+                    if let chosen, let idx = store.projects.firstIndex(of: chosen), store.projects.count > 1 {
+                        tabTargetRatio = CGFloat(idx + 1) / CGFloat(store.projects.count)
+                    } else {
+                        tabTargetRatio = 0
+                    }
+                    tabScrollTrigger += 1
+                    showingProjectPicker = false
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
-    }
-
-    private var projectTabsBar: some View {
-        ViewThatFits(in: .vertical) {
-            projectTabsContent
-            ScrollView(.vertical, showsIndicators: false) {
-                projectTabsContent
-            }
-            .frame(height: 88)
-        }
     }
 
     private func projectChip(
@@ -866,5 +961,117 @@ struct TodoEditorSheet: View {
         }
         .padding(16)
         .frame(width: 420)
+    }
+}
+
+struct ProjectPickerPopover: View {
+    let projects: [String]
+    let openCountAll: Int
+    let openCountForProject: (String) -> Int
+    let selectedProject: String?
+    let onSelect: (String?) -> Void
+
+    @State private var searchText = ""
+
+    private var filteredProjects: [(Int, String)] {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let indexed = Array(projects.enumerated())
+        if trimmed.isEmpty {
+            return indexed
+        }
+        let lower = trimmed.lowercased()
+        return indexed.filter { $0.element.lowercased().contains(lower) }
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("搜索项目...", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        pickerRow(title: "全部项目", count: openCountAll, color: .accentColor, selected: selectedProject == nil) {
+                            onSelect(nil)
+                        }
+                        Divider().opacity(0.2).padding(.vertical, 2)
+                    }
+
+                    ForEach(filteredProjects, id: \.1) { idx, proj in
+                        pickerRow(
+                            title: proj,
+                            count: openCountForProject(proj),
+                            color: ProjectStyle.color(for: proj, index: idx),
+                            selected: selectedProject == proj
+                        ) {
+                            onSelect(proj)
+                        }
+                    }
+
+                    if filteredProjects.isEmpty {
+                        Text("无匹配项目")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 16)
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+        }
+        .padding(10)
+        .frame(width: 230)
+    }
+
+    private func pickerRow(
+        title: String,
+        count: Int,
+        color: Color,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 7, height: 7)
+                Text(title)
+                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(count)")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.secondary)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
