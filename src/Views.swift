@@ -61,6 +61,52 @@ struct WindowDragHandle: NSViewRepresentable {
     }
 }
 
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                maxLineWidth = max(maxLineWidth, x - spacing)
+                x = 0
+                y += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        maxLineWidth = max(maxLineWidth, max(0, x - spacing))
+        let totalWidth = maxWidth.isFinite ? maxWidth : maxLineWidth
+        return CGSize(width: totalWidth, height: y + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
 private enum EditorTarget: Identifiable {
     case create
     case edit(TodoItem)
@@ -219,7 +265,7 @@ struct TodoRootView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help(store.windowMode == .desktop ? "贴桌面层（已固定位置，切到普通/置顶可拖动）· 点击切换模式" : "点击切换窗口层级：贴桌面层 / 始终置顶 / 普通窗口")
+            .help(store.windowMode == .desktop ? "贴桌面层（固定位置，拖边缘可调大小；切到普通/置顶可移动位置）· 点击切换模式" : "点击切换窗口层级：贴桌面层 / 始终置顶 / 普通窗口")
 
             Button {
                 showingOpacityPopover.toggle()
@@ -348,26 +394,34 @@ struct TodoRootView: View {
         .frame(height: 40)
     }
 
-    private var projectTabsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                projectChip(title: "全部", count: store.openCount, color: .accentColor, isSelected: store.selectedProject == nil) {
-                    store.selectedProject = nil
-                }
+    private var projectTabsContent: some View {
+        FlowLayout(spacing: 6, lineSpacing: 6) {
+            projectChip(title: "全部", count: store.openCount, color: .accentColor, isSelected: store.selectedProject == nil) {
+                store.selectedProject = nil
+            }
 
-                ForEach(store.projects, id: \.self) { proj in
-                    projectChip(
-                        title: proj,
-                        count: store.openCount(for: proj),
-                        color: ProjectStyle.color(for: proj),
-                        isSelected: store.selectedProject == proj
-                    ) {
-                        store.selectedProject = proj
-                    }
+            ForEach(Array(store.projects.enumerated()), id: \.element) { idx, proj in
+                projectChip(
+                    title: proj,
+                    count: store.openCount(for: proj),
+                    color: ProjectStyle.color(for: proj, index: idx),
+                    isSelected: store.selectedProject == proj
+                ) {
+                    store.selectedProject = proj
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var projectTabsBar: some View {
+        ViewThatFits(in: .vertical) {
+            projectTabsContent
+            ScrollView(.vertical, showsIndicators: false) {
+                projectTabsContent
+            }
+            .frame(height: 88)
         }
     }
 
@@ -442,7 +496,7 @@ struct TodoRootView: View {
                     if store.selectedProject == nil {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(ProjectStyle.color(for: proj))
+                                .fill(ProjectStyle.color(for: proj, index: store.projects.firstIndex(of: proj)))
                                 .frame(width: 8, height: 8)
                             Text(proj)
                                 .font(.system(size: 12, weight: .semibold))

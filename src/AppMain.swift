@@ -166,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
             win.level = NSWindow.Level(rawValue: desktopLevel)
             win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            win.styleMask.remove(.resizable)
+            win.styleMask.insert(.resizable)
             win.isMovable = false
             win.isMovableByWindowBackground = false
         case .floating:

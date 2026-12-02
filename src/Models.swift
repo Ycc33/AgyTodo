@@ -117,9 +117,14 @@ enum ProjectStyle {
         Color(red: 0.92, green: 0.34, blue: 0.34),
         Color(red: 0.66, green: 0.45, blue: 0.96),
         Color(red: 0.24, green: 0.76, blue: 0.52),
+        Color(red: 0.96, green: 0.76, blue: 0.22),
+        Color(red: 0.91, green: 0.42, blue: 0.73),
     ]
 
-    static func color(for project: String) -> Color {
+    static func color(for project: String, index: Int? = nil) -> Color {
+        if let idx = index, idx >= 0 {
+            return palette[idx % palette.count]
+        }
         var hash: UInt64 = 5381
         for b in project.utf8 {
             hash = ((hash << 5) &+ hash) &+ UInt64(b)
