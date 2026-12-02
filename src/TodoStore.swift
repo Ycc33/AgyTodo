@@ -10,9 +10,17 @@ final class TodoStore: ObservableObject {
     static let desktopIdleOpacityKey = "AgyTodoDesktopIdleOpacity"
     static let activeOpacityKey = "AgyTodoActiveOpacity"
 
-    @Published var items: [TodoItem] = []
+    @Published var items: [TodoItem] = [] {
+        didSet {
+            rebuildDerivedCache()
+        }
+    }
     @Published var selectedProject: String? = nil
-    @Published var showCompleted: Bool = false
+    @Published var showCompleted: Bool = false {
+        didSet {
+            rebuildDerivedCache()
+        }
+    }
     @Published var bannerMessage: String? = nil
     @Published var windowMode: WindowMode {
         didSet {
@@ -27,7 +35,6 @@ final class TodoStore: ObservableObject {
                 desktopIdleOpacity = clamped
                 return
             }
-            UserDefaults.standard.set(clamped, forKey: Self.desktopIdleOpacityKey)
             onOpacityChanged?()
         }
     }
@@ -38,23 +45,26 @@ final class TodoStore: ObservableObject {
                 activeOpacity = clamped
                 return
             }
-            UserDefaults.standard.set(clamped, forKey: Self.activeOpacityKey)
             onOpacityChanged?()
         }
     }
-    @Published var previewOpacity: Double? = nil {
+    var previewOpacity: Double? = nil {
         didSet {
             onOpacityChanged?()
         }
     }
     @Published var isVisuallyActive: Bool = false
 
+    private(set) var projects: [String] = []
+    private(set) var openCount: Int = 0
+    private var openCountByProject: [String: Int] = [:]
+    private var visibleItemsByProject: [String: [TodoItem]] = [:]
+
     var onCountChanged: ((Int) -> Void)?
     var onWindowModeChanged: ((WindowMode) -> Void)?
     var onOpacityChanged: (() -> Void)?
 
     private var lastKnownData: Data?
-    private var dirFD: Int32 = -1
     private var dirSource: DispatchSourceFileSystemObject?
 
     private static let isoFormatter: ISO8601DateFormatter = {
@@ -86,47 +96,54 @@ final class TodoStore: ObservableObject {
         startDirectoryWatcher()
     }
 
+    func commitOpacitySettings() {
+        let defaults = UserDefaults.standard
+        defaults.set(desktopIdleOpacity, forKey: Self.desktopIdleOpacityKey)
+        defaults.set(activeOpacity, forKey: Self.activeOpacityKey)
+    }
+
     func resetOpacityDefaults() {
         previewOpacity = nil
         desktopIdleOpacity = 0.58
         activeOpacity = 1.0
+        commitOpacitySettings()
     }
 
     deinit {
         dirSource?.cancel()
         dirSource = nil
-        if dirFD >= 0 {
-            close(dirFD)
-            dirFD = -1
-        }
-    }
-
-    var projects: [String] {
-        var seen = Set<String>()
-        var ordered: [String] = []
-        for item in items where !seen.contains(item.project) {
-            seen.insert(item.project)
-            ordered.append(item.project)
-        }
-        return ordered
-    }
-
-    var openCount: Int {
-        items.filter { !$0.completed }.count
     }
 
     func openCount(for project: String) -> Int {
-        items.filter { $0.project == project && !$0.completed }.count
-    }
-
-    func totalCount(for project: String) -> Int {
-        items.filter { $0.project == project }.count
+        openCountByProject[project] ?? 0
     }
 
     func visibleItems(for project: String) -> [TodoItem] {
-        items
-            .filter { $0.project == project && (showCompleted || !$0.completed) }
-            .sorted { a, b in
+        visibleItemsByProject[project] ?? []
+    }
+
+    private func rebuildDerivedCache() {
+        var seenProjects = Set<String>()
+        var orderedProjects: [String] = []
+        var totalOpen = 0
+        var counts: [String: Int] = [:]
+        var groupedVisible: [String: [TodoItem]] = [:]
+
+        for item in items {
+            if seenProjects.insert(item.project).inserted {
+                orderedProjects.append(item.project)
+            }
+            if !item.completed {
+                totalOpen += 1
+                counts[item.project, default: 0] += 1
+            }
+            if showCompleted || !item.completed {
+                groupedVisible[item.project, default: []].append(item)
+            }
+        }
+
+        for proj in groupedVisible.keys {
+            groupedVisible[proj]?.sort { a, b in
                 if a.completed != b.completed {
                     return !a.completed
                 }
@@ -135,6 +152,16 @@ final class TodoStore: ObservableObject {
                 }
                 return a.id < b.id
             }
+        }
+
+        projects = orderedProjects
+        openCount = totalOpen
+        openCountByProject = counts
+        visibleItemsByProject = groupedVisible
+
+        if let selected = selectedProject, !seenProjects.contains(selected) {
+            selectedProject = nil
+        }
     }
 
     private func ensureStorageDirectory() {
@@ -144,7 +171,6 @@ final class TodoStore: ObservableObject {
     private func startDirectoryWatcher() {
         let fd = open(Self.dataDirURL.path, O_EVTONLY)
         guard fd >= 0 else { return }
-        dirFD = fd
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename],
@@ -153,11 +179,8 @@ final class TodoStore: ObservableObject {
         source.setEventHandler { [weak self] in
             self?.reloadFromDisk()
         }
-        source.setCancelHandler { [weak self] in
-            if let fd = self?.dirFD, fd >= 0 {
-                close(fd)
-                self?.dirFD = -1
-            }
+        source.setCancelHandler {
+            close(fd)
         }
         dirSource = source
         source.resume()

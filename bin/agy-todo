@@ -232,9 +232,17 @@ def cmd_update(args: argparse.Namespace) -> int:
         print(f"错误：未找到 ID 为 {args.id} 的待办", file=sys.stderr)
         return 1
     if args.project is not None:
-        item["project"] = args.project.strip()
+        proj = args.project.strip()
+        if not proj:
+            print("错误：--project 不能为空", file=sys.stderr)
+            return 1
+        item["project"] = proj
     if args.title is not None:
-        item["title"] = args.title.strip()
+        ttl = args.title.strip()
+        if not ttl:
+            print("错误：--title 不能为空", file=sys.stderr)
+            return 1
+        item["title"] = ttl
     if args.priority is not None:
         item["priority"] = args.priority
     if args.summary is not None:

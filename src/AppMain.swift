@@ -256,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let str = UserDefaults.standard.string(forKey: Self.frameDefaultsKey) else { return nil }
         let rect = NSRectFromString(str)
         guard rect.width >= 340, rect.height >= 420 else { return nil }
+        guard NSScreen.screens.contains(where: { $0.visibleFrame.intersects(rect) }) else { return nil }
         return rect
     }
 
@@ -263,7 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saveFrame()
     }
 
-    func windowDidResize(_ notification: Notification) {
+    func windowDidEndLiveResize(_ notification: Notification) {
+        saveFrame()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
         saveFrame()
     }
 
