@@ -350,11 +350,42 @@ final class TodoStore: ObservableObject {
         let displayName = item.conversationTitle.isEmpty ? item.conversationId : item.conversationTitle
         bannerMessage = "已复制「\(displayName)」· 请在 Antigravity 按 ⌘K 粘贴回车定位"
 
+        activateAntigravity()
+    }
+
+    private func activateAntigravity() {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: Self.antigravityBundleID)
-        if let app = running.first {
-            app.activate(options: [.activateAllWindows])
-        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.antigravityBundleID) {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        let targetApp = running.first { $0.activationPolicy == .regular } ?? running.first
+        let targetURL = targetApp?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.antigravityBundleID)
+
+        if let app = targetApp {
+            NSApp.yieldActivation(to: app)
+            if app.isHidden {
+                app.unhide()
+            }
+        }
+
+        if let appURL = targetURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
+                guard error != nil else { return }
+                DispatchQueue.main.async {
+                    if let app = targetApp, app.activate(options: [.activateAllWindows]) {
+                        return
+                    }
+                    self?.bannerMessage = "已复制标题，但未能自动切到 Antigravity，请手动切换后按 ⌘K 粘贴"
+                }
+            }
+            return
+        }
+
+        if let app = targetApp {
+            if !app.activate(options: [.activateAllWindows]) {
+                bannerMessage = "已复制标题，但未能自动切到 Antigravity，请手动切换后按 ⌘K 粘贴"
+            }
+        } else {
+            bannerMessage = "已复制标题，但未找到已安装的 Antigravity 应用"
         }
     }
 

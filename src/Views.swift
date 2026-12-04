@@ -650,35 +650,72 @@ struct TodoRootView: View {
                         .foregroundStyle(item.completed ? .secondary : .primary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: 6) {
-                        if item.priority != .none {
-                            Text(item.priority.label)
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(item.priority.color.opacity(0.16))
-                                .foregroundStyle(item.priority.color)
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleExpanded(item.id)
                         }
 
-                        if !item.checklist.isEmpty {
-                            Label("\(item.doneCheckCount)/\(item.checklist.count)", systemImage: "checklist")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            if item.priority != .none {
+                                Text(item.priority.label)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(item.priority.color.opacity(0.16))
+                                    .foregroundStyle(item.priority.color)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+
+                            if !item.checklist.isEmpty {
+                                Label("\(item.doneCheckCount)/\(item.checklist.count)", systemImage: "checklist")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleExpanded(item.id)
                         }
 
                         if !item.conversationTitle.isEmpty {
-                            Text(item.conversationTitle)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            if !item.conversationId.isEmpty {
+                                Button {
+                                    store.jumpToConversation(item: item)
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(item.conversationTitle)
+                                            .lineLimit(1)
+                                        Image(systemName: "arrow.up.forward")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Color.accentColor.opacity(0.92))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.accentColor.opacity(0.10))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击复制并切到 Antigravity：\(item.conversationTitle)")
+                            } else {
+                                Text(item.conversationTitle)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        toggleExpanded(item.id)
+                                    }
+                            }
                         }
+
+                        Spacer(minLength: 0)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                toggleExpanded(item.id)
+                            }
                     }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    toggleExpanded(item.id)
                 }
 
                 if !item.conversationId.isEmpty {
